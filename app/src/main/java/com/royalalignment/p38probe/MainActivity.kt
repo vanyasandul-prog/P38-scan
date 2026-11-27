@@ -77,14 +77,47 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         adapter = getSystemService(BluetoothManager::class.java)?.adapter
         buildUi()
-        log("P38 Probe 0.1  |  Android ${Build.VERSION.RELEASE}, ${Build.MODEL}")
+        log("P38 Probe 0.2  |  Android ${Build.VERSION.RELEASE}, ${Build.MODEL}")
         log("Запросов в шину автомобиля зонд не отправляет.")
+        installCrashLogger()
         ensurePermission()
     }
 
     override fun onDestroy() {
         disconnect(quiet = true)
         super.onDestroy()
+    }
+
+    /** Фоновый поток, который не роняет приложение: любая ошибка уходит в журнал. */
+    private fun bg(name: String, block: () -> Unit) {
+        thread(name = name) {
+            try {
+                block()
+            } catch (e: Throwable) {
+                log("Ошибка в потоке $name: ${e.javaClass.simpleName}: ${e.message}")
+                if (name == "bt-connect") setStatus("не подключено")
+            }
+        }
+    }
+
+    /** Если приложение всё же упадёт, трассировка покажется в журнале при следующем запуске. */
+    private fun installCrashLogger() {
+        val prefs = getSharedPreferences("p38probe", MODE_PRIVATE)
+        val old = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                prefs.edit().putString("crash", "поток ${t.name}\n$sw").commit()
+            } catch (_: Throwable) {
+            }
+            old?.uncaughtException(t, e)
+        }
+        val last = prefs.getString("crash", null)
+        if (last != null) {
+            log("!!! ПРОШЛЫЙ ЗАПУСК УПАЛ:\n$last")
+            prefs.edit().remove("crash").apply()
+        }
     }
 
     // ---------------------------------------------------------------- UI
@@ -293,8 +326,9 @@ class MainActivity : Activity() {
         }
         val dev = devices[i]
         setStatus("подключаюсь…")
-        thread(name = "bt-connect") {
-            adapter?.cancelDiscovery()
+        // cancelDiscovery() не вызываем: на Android 12+ ему нужно разрешение BLUETOOTH_SCAN,
+        // а поиск устройств мы не запускаем.
+        bg("bt-connect") {
             val attempts: List<Pair<String, () -> BluetoothSocket>> = listOf(
                 "SPP (защищённый)" to { dev.createRfcommSocketToServiceRecord(sppUuid) },
                 "SPP (обычный)" to { dev.createInsecureRfcommSocketToServiceRecord(sppUuid) },
@@ -313,7 +347,7 @@ class MainActivity : Activity() {
                     log("Подключено: $label")
                     setStatus("подключено")
                     readLoop(s.inputStream)
-                    return@thread
+                    return@bg
                 } catch (e: Exception) {
                     log("  не вышло: ${e.javaClass.simpleName}: ${e.message}")
                     try {
@@ -408,7 +442,7 @@ class MainActivity : Activity() {
         if (cbLf.isChecked) data += byteArrayOf(10)
         if (data.isEmpty()) return
         val payload = data
-        thread(name = "bt-send") { writeNow(payload) }
+        bg("bt-send") { writeNow(payload) }
     }
 
     /**
@@ -420,7 +454,7 @@ class MainActivity : Activity() {
             log("Сначала подключись")
             return
         }
-        thread(name = "bt-probe") {
+        bg("bt-probe") {
             log("=== ЗОНД: слушаю 3 секунды ===")
             Thread.sleep(3000)
             val steps = listOf("ATZ", "ATI", "ATE0", "ATL0", "ATRV", "ATDP")
